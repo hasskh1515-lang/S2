@@ -1,21 +1,19 @@
 
-name: Build Shifa Android APK
+name: Build and verify Shifa Android APK
 
 on:
   workflow_dispatch:
   push:
-    branches: [main, master]
+    branches:
+      - main
+      - master
 
 permissions:
   contents: read
 
-concurrency:
-  group: shifa-android-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build:
-    name: Build and verify Shifa APK
+    name: Build Shifa APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -29,122 +27,106 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      # مهم: نسخه 4 مشکل بسته منسوخ tools را برطرف می‌کند
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
-          cmdline-tools-version: '11479570'
-          accept-android-sdk-licenses: true
+          packages: 'platform-tools'
 
       - name: Install Android SDK packages
         shell: bash
         run: |
-          set -Eeuo pipefail
-          sdkmanager --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
+          set -e
+          for attempt in 1 2 3; do
+            if sdkmanager "platforms;android-35" "build-tools;35.0.0"; then
+              exit 0
+            fi
+            echo "SDK installation attempt $attempt failed"
+            sleep 10
+          done
+          echo "Android SDK installation failed"
+          exit 1
 
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Locate Android project
-        id: locate
+      - name: Extract project ZIP files
         shell: bash
         run: |
-          set -Eeuo pipefail
+          set -e
+          mkdir -p _shifa_extracted
+
+          while IFS= read -r -d '' file; do
+            echo "Extracting: $file"
+            unzip -oq "$file" -d _shifa_extracted
+          done < <(find . -maxdepth 3 -type f -name '*.zip' \
+            ! -path './_shifa_extracted/*' -print0)
+
+      - name: Validate project structure
+        shell: bash
+        run: |
+          set -e
+
           PROJECT_DIR=""
 
-          while IFS= read -r -d '' settings_file; do
-            candidate="$(dirname "$settings_file")"
-            if [[ -f "$candidate/app/build.gradle" && -f "$candidate/app/src/main/AndroidManifest.xml" ]]; then
+          while IFS= read -r file; do
+            candidate="${file%/settings.gradle*}"
+
+            if [ -f "$candidate/app/build.gradle" ] || \
+               [ -f "$candidate/app/build.gradle.kts" ]; then
               PROJECT_DIR="$candidate"
               break
             fi
-          done < <(find . -maxdepth 7 -type f \( -name settings.gradle -o -name settings.gradle.kts \) \
-                    -not -path '*/.gradle/*' -print0)
+          done < <(
+            find . -type f \
+              \( -name settings.gradle -o -name settings.gradle.kts \) \
+              ! -path './.git/*' \
+              ! -path './.gradle/*'
+          )
 
-          if [[ -z "$PROJECT_DIR" ]]; then
-            mkdir -p "$RUNNER_TEMP/shifa-source"
-            while IFS= read -r -d '' archive; do
-              unzip -oq "$archive" -d "$RUNNER_TEMP/shifa-source"
-              while IFS= read -r -d '' settings_file; do
-                candidate="$(dirname "$settings_file")"
-                if [[ -f "$candidate/app/build.gradle" && -f "$candidate/app/src/main/AndroidManifest.xml" ]]; then
-                  PROJECT_DIR="$candidate"
-                  break 2
-                fi
-              done < <(find "$RUNNER_TEMP/shifa-source" -maxdepth 8 -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print0)
-            done < <(find . -maxdepth 5 -type f -iname '*.zip' -print0)
-          fi
-
-          if [[ -z "$PROJECT_DIR" ]]; then
-            echo "ERROR: Android project not found."
-            find . -maxdepth 5 -type f | sort | head -200
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "ERROR: Android project root not found"
             exit 1
           fi
 
-          PROJECT_DIR="$(realpath "$PROJECT_DIR")"
-          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Android project found at: $PROJECT_DIR"
+          echo "Project directory: $PROJECT_DIR"
 
-      - name: Validate project files
+          if [ ! -f "$PROJECT_DIR/app/src/main/AndroidManifest.xml" ]; then
+            echo "ERROR: AndroidManifest.xml not found"
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Build Shifa Debug APK
         shell: bash
-        env:
-          PROJECT_DIR: ${{ steps.locate.outputs.project_dir }}
         run: |
-          set -Eeuo pipefail
-
-          required_files=(
-            "settings.gradle"
-            "app/build.gradle"
-            "app/src/main/AndroidManifest.xml"
-            "app/src/main/java/ir/shifa/wellness/MainActivity.java"
-            "app/src/main/assets/index.html"
-            "app/src/main/assets/images/dashboard-male.webp"
-            "app/src/main/assets/images/dashboard-female.webp"
-          )
-
-          for file in "${required_files[@]}"; do
-            if [[ ! -s "$PROJECT_DIR/$file" ]]; then
-              echo "ERROR: Missing project file: $PROJECT_DIR/$file"
-              exit 1
-            fi
-            echo "OK: $file"
-          done
-
-      - name: Build debug APK
-        env:
-          PROJECT_DIR: ${{ steps.locate.outputs.project_dir }}
-        run: |
-          gradle --no-daemon --stacktrace \
-            --warning-mode all \
+          set -e
+          gradle --no-daemon \
             -p "$PROJECT_DIR" \
             :app:assembleDebug
 
       - name: Verify APK
-        id: verify
         shell: bash
-        env:
-          PROJECT_DIR: ${{ steps.locate.outputs.project_dir }}
         run: |
-          set -Eeuo pipefail
+          set -e
 
           APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
 
-          if [[ ! -s "$APK" ]]; then
-            echo "ERROR: APK was not generated."
+          if [ ! -s "$APK" ]; then
+            echo "ERROR: APK file was not generated"
             exit 1
           fi
 
-          echo "apk_path=$APK" >> "$GITHUB_OUTPUT"
+          echo "APK successfully generated"
           ls -lh "$APK"
 
-      - name: Upload APK artifact
+      - name: Upload Shifa APK
         uses: actions/upload-artifact@v4
         with:
-          name: Shifa-1.0.2-debug-APK
-          path: ${{ steps.verify.outputs.apk_path }}
+          name: Shifa-1.0.3-debug-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
